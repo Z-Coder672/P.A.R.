@@ -300,8 +300,8 @@ MOD_WEB_SEARCH           = os.getenv("MOD_WEB_SEARCH", "1").strip().lower() not 
 # Hard cap on searches per check. Enforced by a PreToolUse hook, NOT by max_turns:
 # one turn can hold several parallel searches, and running out of turns ends the
 # call with no verdict, whereas a denied search still lets the model answer.
-MOD_WEB_SEARCH_MAX_SEARCHES = int(os.getenv("MOD_WEB_SEARCH_MAX_SEARCHES", "3"))
-MOD_WEB_SEARCH_MAX_TURNS = int(os.getenv("MOD_WEB_SEARCH_MAX_TURNS", "8"))
+MOD_WEB_SEARCH_MAX_SEARCHES = int(os.getenv("MOD_WEB_SEARCH_MAX_SEARCHES", "5"))
+MOD_WEB_SEARCH_MAX_TURNS = int(os.getenv("MOD_WEB_SEARCH_MAX_TURNS", "10"))
 MOD_WEB_SEARCH_TIMEOUT   = int(os.getenv("MOD_WEB_SEARCH_TIMEOUT", "120"))
 MOD_CALL_TIMEOUT = (max(MOD_CHECK_TIMEOUT, MOD_WEB_SEARCH_TIMEOUT)
                     if MOD_WEB_SEARCH else MOD_CHECK_TIMEOUT)
