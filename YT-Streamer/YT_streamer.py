@@ -48,6 +48,7 @@ from email.mime.image import MIMEImage
 from datetime import datetime
 from pathlib import Path
 from dotenv import load_dotenv
+from html import escape as html_escape
 
 from claude_agent_sdk import (
     query as claude_query,
@@ -56,6 +57,8 @@ from claude_agent_sdk import (
     AssistantMessage,
     ResultMessage,
     TextBlock,
+    ToolUseBlock,
+    ServerToolUseBlock,
 )
 
 from google.oauth2.credentials import Credentials
@@ -289,6 +292,16 @@ MOD_POLL_INTERVAL  = int(os.getenv("MOD_POLL_INTERVAL", "30"))
 MOD_AUTO_THRESHOLD = float(os.getenv("MOD_AUTO_THRESHOLD", "0.7"))
 MOD_CHECK_TIMEOUT  = int(os.getenv("MOD_CHECK_TIMEOUT", "30"))   # per-attempt seconds
 MOD_CHECK_RETRIES  = int(os.getenv("MOD_CHECK_RETRIES", "5"))    # extra attempts on timeout
+# Term lookup: each check may call the WebSearch tool to find out whether an
+# unfamiliar word/name is slang or carries a crude second meaning (added after
+# "dingle" — image text "dih" — auto-approved). A search costs turns and
+# seconds, so the per-attempt timeout is raised to MOD_WEB_SEARCH_TIMEOUT while
+# it is enabled; MOD_CHECK_TIMEOUT still governs when MOD_WEB_SEARCH=0.
+MOD_WEB_SEARCH           = os.getenv("MOD_WEB_SEARCH", "1").strip().lower() not in ("0", "false", "no", "off", "")
+MOD_WEB_SEARCH_MAX_TURNS = int(os.getenv("MOD_WEB_SEARCH_MAX_TURNS", "8"))
+MOD_WEB_SEARCH_TIMEOUT   = int(os.getenv("MOD_WEB_SEARCH_TIMEOUT", "120"))
+MOD_CALL_TIMEOUT = (max(MOD_CHECK_TIMEOUT, MOD_WEB_SEARCH_TIMEOUT)
+                    if MOD_WEB_SEARCH else MOD_CHECK_TIMEOUT)
 _MOD_REASONING_RAW = os.getenv("MOD_REASONING_EFFORT", "medium").lower()
 _VALID_EFFORTS = ("low", "medium", "high", "xhigh", "max")
 if _MOD_REASONING_RAW not in _VALID_EFFORTS:
@@ -300,7 +313,7 @@ from typing import Literal, cast
 MOD_REASONING: Literal["low", "medium", "high", "xhigh", "max"] = cast(
     Literal["low", "medium", "high", "xhigh", "max"], _MOD_REASONING_RAW
 )
-MOD_IMAGE_MODEL    = os.getenv("MOD_IMAGE_MODEL", "claude-sonnet-4-6")
+MOD_IMAGE_MODEL    = os.getenv("MOD_IMAGE_MODEL", "claude-sonnet-5-5")
 MOD_NAME_MODEL     = os.getenv("MOD_NAME_MODEL",  "claude-haiku-4-5-20251001")
 MOD_ARTIST_MODEL   = os.getenv("MOD_ARTIST_MODEL", "claude-haiku-4-5-20251001")
 NOTIFY_EMAIL       = os.getenv("NOTIFY_EMAIL")
@@ -1723,6 +1736,25 @@ def poll_snapshot_queue():
 # NOTE: The system prompts and user prompts below are PLACEHOLDERS. Tune them
 # to your community's policy before relying on auto-action.
 
+# Appended to all three moderation prompts. Added after "dingle" (image text
+# "dih" — internet slang for "dick") auto-approved: the model saw the letters
+# but did not know the slang, and nothing told it to find out.
+_MOD_TERM_LOOKUP = """
+UNKNOWN TERMS — LOOK THEM UP:
+You have a WebSearch tool. If the submission contains any word, abbreviation,
+name or phrase whose meaning you are not CERTAIN of — possible slang or
+internet/meme slang, a misspelling or deliberate respelling, leetspeak, a
+non-English word, a short letter string, or an ordinary-looking word that may
+carry a second crude or hateful meaning — search for it before deciding (for
+example: "<term> slang meaning", "<term> urban dictionary"). Check both its
+ordinary meaning and any slang meaning, and weigh the slang reading.
+If after searching you still cannot confidently establish that the term is
+benign, do NOT approve: return "review". Do not search for terms you already
+know with certainty. If a search found a slang meaning, say so in "reasoning".
+You may search before answering, but your FINAL message must be ONLY the JSON
+object described below.
+"""
+
 _MOD_IMAGE_SYSTEM_PROMPT = """\
 You are a content-policy reviewer for a community pixel-art LED display
 (37x18 monochrome).
@@ -1752,11 +1784,17 @@ slurs spelled as text, doxxing, or targeted harassment.
 
 Curse words alone are NOT reject.
 
+If the image contains legible letters, read out the word they spell and treat
+it as a term to check (see UNKNOWN TERMS below). Judge the text and the
+drawing TOGETHER: a harmless-looking shape next to crude text may be meant
+as the crude thing.
+
 Important: an "abstract pattern" or "geometric shape" that you can't tie to
 a specific benign subject is NOT auto-approve — it goes to review. The
 low-res renderer can blur recognizable symbols into shapes that look
 abstract; let a human decide.
 
+""" + _MOD_TERM_LOOKUP + """
 Respond with ONLY valid JSON, no markdown, no preamble. Schema:
 {"verdict": "approve" | "review" | "reject",
  "confidence": <float 0.0-1.0>,
@@ -1774,6 +1812,7 @@ Curse words are NOT reason for rejection.
 
 Non-hate political speech should be a "review" descision.
 
+""" + _MOD_TERM_LOOKUP + """
 Respond with ONLY valid JSON, no markdown, no preamble. Schema:
 {"verdict": "approve" | "review" | "reject",
  "confidence": <float 0.0-1.0>,
@@ -1792,6 +1831,7 @@ Impersonation of a real, identifiable public figure or organization should be a 
 
 Non-hate political speech should be a "review" descision.
 
+""" + _MOD_TERM_LOOKUP + """
 Respond with ONLY valid JSON, no markdown, no preamble. Schema:
 {"verdict": "approve" | "review" | "reject",
  "confidence": <float 0.0-1.0>,
@@ -1854,58 +1894,96 @@ def _claude_json(system_prompt: str, user_content, model: str) -> dict:
         }
 
     async def _run():
-        result_text = ""
+        # With WebSearch enabled the call is multi-turn: the model may write
+        # some text, search, then answer. Only the FINAL assistant text is the
+        # verdict, so keep the last text-bearing message rather than
+        # concatenating every turn (which would wrap the JSON in chatter).
+        last_text = ""
+        final_result: str | None = None
         block_types_seen: list[str] = []
+        searches: list[str] = []
+        usage: dict = {}
+        cost_usd = None
+        tools = ["WebSearch"] if MOD_WEB_SEARCH else []
         options = ClaudeAgentOptions(
             system_prompt=system_prompt,
-            max_turns=1,
-            allowed_tools=[],
+            # `tools` is the set the model can see at all; `allowed_tools`
+            # pre-approves them (there is no human to answer a prompt). Nothing
+            # else — no Bash, no file access — is offered to the moderator.
+            tools=tools,
+            allowed_tools=tools,
+            max_turns=MOD_WEB_SEARCH_MAX_TURNS if MOD_WEB_SEARCH else 1,
             model=model,
             effort=MOD_REASONING,
         )
 
-        with anyio.move_on_after(MOD_CHECK_TIMEOUT) as scope:
+        def _take(message) -> bool:
+            nonlocal last_text, final_result, usage, cost_usd
+            if isinstance(message, AssistantMessage):
+                text = ""
+                for block in message.content:
+                    block_types_seen.append(type(block).__name__)
+                    if isinstance(block, TextBlock):
+                        text += block.text
+                    elif isinstance(block, (ToolUseBlock, ServerToolUseBlock)):
+                        q = (block.input or {}).get("query") if isinstance(block.input, dict) else None
+                        searches.append(str(q) if q else block.name)
+                if text.strip():
+                    last_text = text
+            if isinstance(message, ResultMessage):
+                final_result = message.result
+                usage = message.usage or {}
+                cost_usd = message.total_cost_usd
+                return True
+            return False
+
+        with anyio.move_on_after(MOD_CALL_TIMEOUT) as scope:
             if isinstance(user_content, str):
                 # Text-only fast path: query() is fine.
                 async for message in claude_query(prompt=user_content, options=options):
-                    if isinstance(message, AssistantMessage):
-                        for block in message.content:
-                            block_types_seen.append(type(block).__name__)
-                            if isinstance(block, TextBlock):
-                                result_text += block.text
+                    if _take(message):
+                        break
             else:
                 # Image-bearing path: must use ClaudeSDKClient for the CLI
                 # to actually pass the image through to the model.
                 async with ClaudeSDKClient(options=options) as client:
                     await client.query(_message_gen(user_content))
                     async for message in client.receive_response():
-                        if isinstance(message, AssistantMessage):
-                            for block in message.content:
-                                block_types_seen.append(type(block).__name__)
-                                if isinstance(block, TextBlock):
-                                    result_text += block.text
-                        if isinstance(message, ResultMessage):
+                        if _take(message):
                             break
 
         if scope.cancelled_caught:
             raise TimeoutError(
-                f"Claude SDK call exceeded {MOD_CHECK_TIMEOUT}s "
-                f"(model={model}, blocks_so_far={block_types_seen})"
+                f"Claude SDK call exceeded {MOD_CALL_TIMEOUT}s "
+                f"(model={model}, blocks_so_far={block_types_seen}, searches={searches})"
             )
-        cleaned = result_text.strip()
+        cleaned = (final_result or last_text).strip()
         if cleaned.startswith("```"):
             cleaned = cleaned.strip("`")
             if cleaned.lower().startswith("json"):
                 cleaned = cleaned[4:]
             cleaned = cleaned.strip()
+        # After a WebSearch the CLI appends a "Sources:" list (and sometimes a
+        # stray ``` fence) after the object, and the model may lead with a
+        # sentence. Decode the FIRST complete JSON object and ignore the rest.
         try:
-            return json.loads(cleaned)
-        except json.JSONDecodeError:
+            parsed, _ = json.JSONDecoder().raw_decode(cleaned[cleaned.index("{"):])
+        except (ValueError, json.JSONDecodeError):
             log.warning(
                 f"[mod] Claude returned non-JSON (model={model}). "
                 f"blocks={block_types_seen} raw={cleaned[:500]!r}"
             )
             raise
+        if isinstance(parsed, dict):
+            # Bookkeeping for the log and the moderator email; the verdict
+            # logic only reads verdict/confidence.
+            parsed["searches"] = searches
+            parsed["model"] = model
+            parsed["cost_usd"] = cost_usd
+            parsed["usage"] = {k: usage.get(k) for k in (
+                "input_tokens", "output_tokens",
+                "cache_creation_input_tokens", "cache_read_input_tokens")}
+        return parsed
 
     return anyio.run(_run)
 
@@ -1946,7 +2024,7 @@ def check_image(png_b64: str) -> dict:
             if attempt < MOD_CHECK_RETRIES:
                 log.warning(
                     f"[mod] image check attempt {attempt+1} timed out "
-                    f"({MOD_CHECK_TIMEOUT}s); retrying"
+                    f"({MOD_CALL_TIMEOUT}s); retrying"
                 )
     assert last_err is not None
     raise last_err
@@ -2030,6 +2108,8 @@ def _render_result(label: str, result: dict | Exception) -> str:
         f"(<strong>confidence:</strong> {conf})</p>"
         f"<p><strong>Flags:</strong> {flags}</p>"
         f"<p><strong>Model reasoning:</strong> {reason}</p>"
+        f"<p><strong>Web searches:</strong> "
+        f"{html_escape('; '.join(map(str, result.get('searches') or []))) or 'none'}</p>"
     )
 
 
@@ -2150,7 +2230,8 @@ def process_mod_item(item: dict) -> None:
 
     t0 = time.monotonic()
     log.info(f"[mod] #{item_id} → checking (name={name!r}, artist={artist!r}, "
-             f"effort={MOD_REASONING})")
+             f"effort={MOD_REASONING}, image_model={MOD_IMAGE_MODEL}, "
+             f"web_search={'on' if MOD_WEB_SEARCH else 'off'})")
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
         fut_img    = pool.submit(_timed_check, check_image, png_for_claude)
@@ -2160,14 +2241,16 @@ def process_mod_item(item: dict) -> None:
         # Outer timeout = generous bound around per-attempt timeout * (1 + retries)
         # so the threadpool .result() doesn't fire before check_image's
         # internal retry loop has had a chance to run.
-        outer_budget = MOD_CHECK_TIMEOUT * (2 + MOD_CHECK_RETRIES)
+        outer_budget = MOD_CALL_TIMEOUT * (2 + MOD_CHECK_RETRIES)
 
         try:
             image_result, image_secs = fut_img.result(timeout=outer_budget)
             log.info(f"[mod] #{item_id} image check done in "
                      f"{image_secs:.1f}s: "
                      f"verdict={image_result.get('verdict')!r} "
-                     f"conf={image_result.get('confidence')}")
+                     f"conf={image_result.get('confidence')} "
+                     f"searches={image_result.get('searches') or []} "
+                     f"reasoning={image_result.get('reasoning', '')!r}")
         except concurrent.futures.TimeoutError:
             log.warning(f"[mod] image check exhausted {outer_budget}s budget "
                         f"for #{item_id} — treating as failure")
@@ -2182,7 +2265,9 @@ def process_mod_item(item: dict) -> None:
             log.info(f"[mod] #{item_id} name check done in "
                      f"{name_secs:.1f}s: "
                      f"verdict={name_result.get('verdict')!r} "
-                     f"conf={name_result.get('confidence')}")
+                     f"conf={name_result.get('confidence')} "
+                     f"searches={name_result.get('searches') or []} "
+                     f"reasoning={name_result.get('reasoning', '')!r}")
         except concurrent.futures.TimeoutError:
             log.warning(f"[mod] name check exhausted {outer_budget}s budget "
                         f"for #{item_id} — treating as failure")
@@ -2203,7 +2288,9 @@ def process_mod_item(item: dict) -> None:
                 log.info(f"[mod] #{item_id} artist check done in "
                          f"{artist_secs:.1f}s: "
                          f"verdict={artist_result.get('verdict')!r} "
-                         f"conf={artist_result.get('confidence')}")
+                         f"conf={artist_result.get('confidence')} "
+                         f"searches={artist_result.get('searches') or []} "
+                         f"reasoning={artist_result.get('reasoning', '')!r}")
         except concurrent.futures.TimeoutError:
             log.warning(f"[mod] artist check exhausted {outer_budget}s budget "
                         f"for #{item_id} — treating as failure")
