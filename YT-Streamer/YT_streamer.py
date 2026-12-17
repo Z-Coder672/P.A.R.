@@ -2145,6 +2145,9 @@ def _render_result(label: str, result: dict | Exception) -> str:
         f"<p><strong>Model reasoning:</strong> {reason}</p>"
         f"<p><strong>Web searches:</strong> "
         f"{html_escape('; '.join(map(str, result.get('searches') or []))) or 'none'}</p>"
+        + (f"<p style='color:#a00'><strong>Search limit reached:</strong> "
+           f"{result['searches_denied']} search(es) blocked, so this check always "
+           f"goes to human review.</p>" if result.get("searches_denied") else "")
     )
 
 
@@ -2238,6 +2241,11 @@ def _post_mod_action(item_id: str, verdict: str) -> bool:
 
 
 def _is_clear_approve(r: dict) -> bool:
+    # A check that hit the search cap left a term un-looked-up, so it is never
+    # auto-approved, however confident: "unknown -> review" is enforced here
+    # rather than left to the model (it approved one such name at 0.85).
+    if r.get("searches_denied"):
+        return False
     return (r.get("verdict") == "approve"
             and float(r.get("confidence", 0.0)) >= MOD_AUTO_THRESHOLD)
 
