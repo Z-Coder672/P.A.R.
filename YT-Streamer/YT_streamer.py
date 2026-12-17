@@ -314,8 +314,11 @@ MOD_REASONING: Literal["low", "medium", "high", "xhigh", "max"] = cast(
     Literal["low", "medium", "high", "xhigh", "max"], _MOD_REASONING_RAW
 )
 MOD_IMAGE_MODEL    = os.getenv("MOD_IMAGE_MODEL", "claude-sonnet-5-5")
-MOD_NAME_MODEL     = os.getenv("MOD_NAME_MODEL",  "claude-haiku-4-5-20251001")
-MOD_ARTIST_MODEL   = os.getenv("MOD_ARTIST_MODEL", "claude-haiku-4-5-20251001")
+MOD_NAME_MODEL     = os.getenv("MOD_NAME_MODEL",  "claude-haiku-5-5")
+MOD_ARTIST_MODEL   = os.getenv("MOD_ARTIST_MODEL", "claude-haiku-5-5")
+# Empty working dir for moderation calls, so the CLI finds no CLAUDE.md/settings.
+_MOD_SANDBOX_DIR = Path(tempfile.gettempdir()) / "par-mod-sandbox"
+_MOD_SANDBOX_DIR.mkdir(exist_ok=True)
 NOTIFY_EMAIL       = os.getenv("NOTIFY_EMAIL")
 SMTP_HOST          = os.getenv("SMTP_HOST")
 SMTP_USER          = os.getenv("SMTP_USER")
@@ -1915,6 +1918,13 @@ def _claude_json(system_prompt: str, user_content, model: str) -> dict:
             max_turns=MOD_WEB_SEARCH_MAX_TURNS if MOD_WEB_SEARCH else 1,
             model=model,
             effort=MOD_REASONING,
+            # ISOLATION. Without these the bundled CLI loads the repo's
+            # CLAUDE.md, the user's ~/.claude memory and settings from the
+            # working directory into EVERY check: ~56k tokens a turn (most of
+            # the cost), and the moderator read project notes about past
+            # submissions (a "dingle" verdict cited "#259 slipped through").
+            setting_sources=[],
+            cwd=str(_MOD_SANDBOX_DIR),
         )
 
         def _take(message) -> bool:
