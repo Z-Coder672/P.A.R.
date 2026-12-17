@@ -57,8 +57,7 @@ from claude_agent_sdk import (
     AssistantMessage,
     ResultMessage,
     TextBlock,
-    ToolUseBlock,
-    ServerToolUseBlock,
+    HookMatcher,
 )
 
 from google.oauth2.credentials import Credentials
@@ -298,6 +297,10 @@ MOD_CHECK_RETRIES  = int(os.getenv("MOD_CHECK_RETRIES", "5"))    # extra attempt
 # seconds, so the per-attempt timeout is raised to MOD_WEB_SEARCH_TIMEOUT while
 # it is enabled; MOD_CHECK_TIMEOUT still governs when MOD_WEB_SEARCH=0.
 MOD_WEB_SEARCH           = os.getenv("MOD_WEB_SEARCH", "1").strip().lower() not in ("0", "false", "no", "off", "")
+# Hard cap on searches per check. Enforced by a PreToolUse hook, NOT by max_turns:
+# one turn can hold several parallel searches, and running out of turns ends the
+# call with no verdict, whereas a denied search still lets the model answer.
+MOD_WEB_SEARCH_MAX_SEARCHES = int(os.getenv("MOD_WEB_SEARCH_MAX_SEARCHES", "3"))
 MOD_WEB_SEARCH_MAX_TURNS = int(os.getenv("MOD_WEB_SEARCH_MAX_TURNS", "8"))
 MOD_WEB_SEARCH_TIMEOUT   = int(os.getenv("MOD_WEB_SEARCH_TIMEOUT", "120"))
 MOD_CALL_TIMEOUT = (max(MOD_CHECK_TIMEOUT, MOD_WEB_SEARCH_TIMEOUT)
@@ -1907,7 +1910,26 @@ def _claude_json(system_prompt: str, user_content, model: str) -> dict:
         searches: list[str] = []
         usage: dict = {}
         cost_usd = None
+        searches_denied = 0
         tools = ["WebSearch"] if MOD_WEB_SEARCH else []
+
+        async def _cap_searches(hook_input, _tool_use_id, _context):
+            # No await between the check and the append, so parallel searches
+            # in one turn can't slip past the cap.
+            nonlocal searches_denied
+            if len(searches) >= MOD_WEB_SEARCH_MAX_SEARCHES:
+                searches_denied += 1
+                return {"hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "deny",
+                    "permissionDecisionReason": (
+                        "Search limit reached. Do not search again. Give your "
+                        "final JSON verdict now from what you already know; if "
+                        "any term is still unknown, the verdict is \"review\"."),
+                }}
+            searches.append(str((hook_input.get("tool_input") or {}).get("query") or "WebSearch"))
+            return {}
+
         options = ClaudeAgentOptions(
             system_prompt=system_prompt,
             # `tools` is the set the model can see at all; `allowed_tools`
@@ -1925,6 +1947,8 @@ def _claude_json(system_prompt: str, user_content, model: str) -> dict:
             # submissions (a "dingle" verdict cited "#259 slipped through").
             setting_sources=[],
             cwd=str(_MOD_SANDBOX_DIR),
+            hooks=({"PreToolUse": [HookMatcher(matcher="WebSearch", hooks=[_cap_searches])]}
+                   if MOD_WEB_SEARCH else None),
         )
 
         def _take(message) -> bool:
@@ -1935,9 +1959,6 @@ def _claude_json(system_prompt: str, user_content, model: str) -> dict:
                     block_types_seen.append(type(block).__name__)
                     if isinstance(block, TextBlock):
                         text += block.text
-                    elif isinstance(block, (ToolUseBlock, ServerToolUseBlock)):
-                        q = (block.input or {}).get("query") if isinstance(block.input, dict) else None
-                        searches.append(str(q) if q else block.name)
                 if text.strip():
                     last_text = text
             if isinstance(message, ResultMessage):
@@ -1984,10 +2005,14 @@ def _claude_json(system_prompt: str, user_content, model: str) -> dict:
                 f"blocks={block_types_seen} raw={cleaned[:500]!r}"
             )
             raise
+        if searches_denied:
+            log.info(f"[mod] search cap ({MOD_WEB_SEARCH_MAX_SEARCHES}) hit: "
+                     f"{searches_denied} further search(es) blocked (model={model})")
         if isinstance(parsed, dict):
             # Bookkeeping for the log and the moderator email; the verdict
             # logic only reads verdict/confidence.
             parsed["searches"] = searches
+            parsed["searches_denied"] = searches_denied
             parsed["model"] = model
             parsed["cost_usd"] = cost_usd
             parsed["usage"] = {k: usage.get(k) for k in (
